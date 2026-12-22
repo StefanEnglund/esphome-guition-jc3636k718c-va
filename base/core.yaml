@@ -7,6 +7,7 @@
 # Always-on core: display (ST77916/QSPI) + touch (CST816) + knob + audio + voice assistant +
 # LED ring + the clock home screen, control tiles and settings. Optional carousel screens
 # (player, timer, games, weather, demo) live as packages in base/screens/ - see base/screens/README.md.
+# The on-device wake word is optional too: base/wake_word.yaml.
 ###############################################################################
 
 substitutions:
@@ -20,19 +21,7 @@ substitutions:
   # For album art: base URL of your HA + the media_player entity (change if different)
   ha_base_url: "http://homeassistant.local:8123"
   player_entity: media_player.voice_knob_player
-  # On-device wake word. Built-in models: alexa, okay_nabu, hey_jarvis, hey_mycroft.
-  # A custom model works too: a URL or local path to its manifest .json.
-  wake_word: "alexa"
-  # Optional wake word tuning. Empty = use the model's own manifest values (default).
-  # wake_word_cutoff: detection threshold 0-1 (e.g. 0.97); higher = fewer false wakes, less sensitive.
-  # wake_word_window: sliding window size in frames (e.g. 5); higher = needs a longer match.
-  wake_word_cutoff: ""
-  wake_word_window: ""
-  # Optional second wake word (same forms as wake_word). Empty = off (default). In HA, set
-  # "Wake word" / "Wake word 2" on the device page; "Assistant 2" then runs for the second one.
-  wake_word_2: ""
-  wake_word_2_cutoff: ""
-  wake_word_2_window: ""
+  # On-device wake word: optional package base/wake_word.yaml (its substitutions live there).
   # Entities for the home screen (toggle each in Settings -> Home). Change if different.
   weather_entity: weather.home
   room_temp_entity: sensor.room_temperature
@@ -384,15 +373,14 @@ voice_assistant:
   id: va
   microphone: i2s_microphone
   speaker: announcement_resampling_speaker   # TTS via the announcement channel (ducks the music)
-  micro_wake_word: mww   # exposes the models to HA (wake word pickers on the device page)
   noise_suppression_level: 2
   auto_gain: 31dBFS
   volume_multiplier: 2.0
   # Wake word works only when connected to HA (Assist pipeline)
   on_client_connected:
-    - micro_wake_word.start:
+    - script.execute: ww_start
   on_client_disconnected:
-    - micro_wake_word.stop:
+    - script.execute: ww_stop
   on_listening:
     - lambda: |-
         id(g_va_active) = true;
@@ -436,7 +424,7 @@ voice_assistant:
               id: media_mixing_input
               decibel_reduction: 0
               duration: 0.3s
-    - micro_wake_word.start:        # resume listening for the wake word
+    - script.execute: ww_start      # resume listening for the wake word
     - script.execute: ring_update
   on_error:
     - lambda: 'id(g_va_active) = false;'
@@ -445,7 +433,7 @@ voice_assistant:
         id: media_mixing_input
         decibel_reduction: 0
         duration: 0.3s
-    - micro_wake_word.start:
+    - script.execute: ww_start
     - script.execute: ring_update
   # --- Timers set by VOICE (HA counts down, the puck shows the same screen as the knob timer) ---
   on_timer_started:
@@ -466,39 +454,6 @@ voice_assistant:
   on_timer_cancelled:
     - lambda: 'id(g_timer_active) = false; id(g_timer_paused) = false; id(g_timer_secs) = 0;'
     - script.execute: timer_render
-
-###############################################################################
-# WAKE WORD on-device (built-in micro_wake_word, no external component; model = ${wake_word})
-###############################################################################
-micro_wake_word:
-  id: mww
-  microphone: i2s_microphone
-  vad:
-  # Same as `- model: ${wake_word}` (id ww_1), plus probability_cutoff / sliding_window_size only
-  # when wake_word_cutoff / wake_word_window are set (left out = the manifest's values apply).
-  # A second model (id ww_2) is added only when wake_word_2 is set, tuned the same way.
-  models: "${ [dict([['id', 'ww_1'], ['model', wake_word]] + ([['probability_cutoff', wake_word_cutoff|float]] if wake_word_cutoff else []) + ([['sliding_window_size', wake_word_window|int]] if wake_word_window else []))] + ([dict([['id', 'ww_2'], ['model', wake_word_2]] + ([['probability_cutoff', wake_word_2_cutoff|float]] if wake_word_2_cutoff else []) + ([['sliding_window_size', wake_word_2_window|int]] if wake_word_2_window else []))] if wake_word_2 else []) }"
-  on_wake_word_detected:
-    - lambda: |-
-        id(g_va_active) = true;
-        id(g_va_phase) = 1;
-    - mixer_speaker.apply_ducking:
-        id: media_mixing_input
-        decibel_reduction: 20
-        duration: 0.15s
-    - lvgl.label.update: { id: va_text, text: "Yes?" }
-    - script.execute: va_show
-    - if:
-        condition: { lambda: 'return id(g_beep_ww);' }
-        then:
-          - media_player.speaker.play_on_device_media_file:
-              id: media_player_speaker
-              media_file: wake_sound
-              announcement: true
-    # Pass the phrase so HA runs the matching assistant ("Assistant 2" for "Wake word 2")
-    - voice_assistant.start:
-        wake_word: !lambda 'return wake_word;'
-    - script.execute: ring_update
 
 # Knob - volume handling is in the `binary_sensor` section (two directional pulses).
 # ──────────────────────────────────────────────────────────────────────────
@@ -914,6 +869,13 @@ globals:
 
 # Shows the volume arc for ~2 s while turning the knob, then hides it (mode: restart)
 script:
+  # Wake word hooks: no-ops here; base/wake_word.yaml extends them with micro_wake_word.start/stop.
+  - id: ww_start
+    then:
+      - lambda: ''
+  - id: ww_stop
+    then:
+      - lambda: ''
   # Carousel router: show the screen for g_base. Core pages directly; optional screens
   # (cars/space) show themselves via g_nav_req. g_nav_anim: 0=left 1=right 2=top 3=bottom.
   - id: show_base
@@ -2124,8 +2086,8 @@ touchscreen:
                 - lambda: 'id(g_ww_on) = !id(g_ww_on);'
                 - if:
                     condition: { lambda: 'return id(g_ww_on);' }
-                    then: [micro_wake_word.start: {}]
-                    else: [micro_wake_word.stop: {}]
+                    then: [script.execute: ww_start]
+                    else: [script.execute: ww_stop]
                 - script.execute: ui_render
           - if: { condition: { lambda: 'return id(g_gesture) == 0 && id(g_sub_idx) == 1;' }, then: [ lambda: 'id(g_beep_ww) = !id(g_beep_ww);', script.execute: ui_render ] }
           - if: { condition: { lambda: 'return id(g_gesture) == 0 && id(g_sub_idx) == 2;' }, then: [ lambda: 'id(g_hold_talk) = !id(g_hold_talk);', script.execute: ui_render ] }

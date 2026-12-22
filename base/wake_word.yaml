@@ -1,0 +1,64 @@
+# =============================================================================
+# On-device wake word (optional package; built-in micro_wake_word, no external component)
+# -----------------------------------------------------------------------------
+# Adds the TensorFlow Lite micro wake word engine. Leave this file out of `files:` to
+# build without it: much less compile time/RAM and a smaller firmware. Voice via HA
+# (tap to talk) works either way. Needs base/core.yaml (microphone, voice assistant,
+# the ww_start / ww_stop hooks).
+# =============================================================================
+
+substitutions:
+  # Built-in models: alexa, okay_nabu, hey_jarvis, hey_mycroft.
+  # A custom model works too: a URL or local path to its manifest .json.
+  wake_word: "alexa"
+  # Optional tuning. Empty = use the model's own manifest values (default).
+  # wake_word_cutoff: detection threshold 0-1 (e.g. 0.97); higher = fewer false wakes, less sensitive.
+  # wake_word_window: sliding window size in frames (e.g. 5); higher = needs a longer match.
+  wake_word_cutoff: ""
+  wake_word_window: ""
+  # Optional second wake word (same forms as wake_word). Empty = off (default). In HA, set
+  # "Wake word" / "Wake word 2" on the device page; "Assistant 2" then runs for the second one.
+  wake_word_2: ""
+  wake_word_2_cutoff: ""
+  wake_word_2_window: ""
+
+voice_assistant:
+  micro_wake_word: mww   # exposes the models to HA (wake word pickers on the device page)
+
+script:
+  - id: !extend ww_start
+    then:
+      - micro_wake_word.start:
+  - id: !extend ww_stop
+    then:
+      - micro_wake_word.stop:
+
+micro_wake_word:
+  id: mww
+  microphone: i2s_microphone
+  vad:
+  # Same as `- model: ${wake_word}` (id ww_1), plus probability_cutoff / sliding_window_size only
+  # when wake_word_cutoff / wake_word_window are set (left out = the manifest's values apply).
+  # A second model (id ww_2) is added only when wake_word_2 is set, tuned the same way.
+  models: "${ [dict([['id', 'ww_1'], ['model', wake_word]] + ([['probability_cutoff', wake_word_cutoff|float]] if wake_word_cutoff else []) + ([['sliding_window_size', wake_word_window|int]] if wake_word_window else []))] + ([dict([['id', 'ww_2'], ['model', wake_word_2]] + ([['probability_cutoff', wake_word_2_cutoff|float]] if wake_word_2_cutoff else []) + ([['sliding_window_size', wake_word_2_window|int]] if wake_word_2_window else []))] if wake_word_2 else []) }"
+  on_wake_word_detected:
+    - lambda: |-
+        id(g_va_active) = true;
+        id(g_va_phase) = 1;
+    - mixer_speaker.apply_ducking:
+        id: media_mixing_input
+        decibel_reduction: 20
+        duration: 0.15s
+    - lvgl.label.update: { id: va_text, text: "Yes?" }
+    - script.execute: va_show
+    - if:
+        condition: { lambda: 'return id(g_beep_ww);' }
+        then:
+          - media_player.speaker.play_on_device_media_file:
+              id: media_player_speaker
+              media_file: wake_sound
+              announcement: true
+    # Pass the phrase so HA runs the matching assistant ("Assistant 2" for "Wake word 2")
+    - voice_assistant.start:
+        wake_word: !lambda 'return wake_word;'
+    - script.execute: ring_update
